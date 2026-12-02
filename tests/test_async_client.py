@@ -108,6 +108,27 @@ async def test_async_response_context_async_with(async_client_with_mock):
     mock_resp.release.assert_called_once()
 
 
+@allure.feature("异步客户端")
+@allure.story("请求执行")
+@allure.title("测试 bool 查询参数转小写字符串、None 被过滤、其他类型原样透传")
+async def test_async_response_context_bool_params_converted(async_client_with_mock):
+    """aiohttp 的 query 值只收 str/int/float，bool 须转小写字符串。"""
+    ac, _ = async_client_with_mock
+    async with ac.get(
+        "/api/test",
+        params={"enabled": True, "closed": False, "keyword": "演示", "empty": None, "pageNum": 1},
+    ):
+        pass
+
+    sent_params = ac._session.request.call_args.kwargs["params"]
+    assert sent_params == {
+        "enabled": "true",
+        "closed": "false",
+        "keyword": "演示",
+        "pageNum": 1,
+    }
+
+
 # ==================== 断言失败处理测试 ====================
 
 

@@ -103,7 +103,8 @@ def collect_list_query_data(
     （null/空串/数值）不参与，避免借汇总字段值破坏请求形态与范围语义）；
     响应值优先：首条记录的匹配值覆盖已有值（含录制值），
     同一参数只收集一次。时间参数（``APIConfig.is_time_param`` 命中或
-    ``extra_time_params`` 传入的单时间参数）不参与收集：其值由
+    ``extra_time_params`` 传入的时间参数——时间对 start/end 成员与单时间
+    参数）不参与收集：其值由
     list_query_data 的 datetime 表达式动态提供，避免响应记录中的
     同语义时间戳字段（如 ``commitTime``）污染搜索条件。
     数值范围对（``value_pairs`` 元数据，非时间的 Start/End 配对）在主收集
@@ -117,7 +118,7 @@ def collect_list_query_data(
         data: 接口响应 JSON（``await r.json()`` 结果）
         list_query_data: list_query_data 类属性字典（原地写入）
         extra_time_params: 时间参数名集合（可选，TIME_PARAMS 闸门未命中的
-            single_time_params 单时间参数与 epoch 时间对成员，其值由
+            时间参数——时间对 start/end 成员与单时间参数，其值由
             list_query_data 的 datetime 表达式动态提供，不参与收集）
         value_pairs: 数值范围对元数据（可选，{词干: {"start": 参数名, "end": 参数名}}，
             来自 api.json value_pairs 落盘，基线取响应词干字段的 min/max）

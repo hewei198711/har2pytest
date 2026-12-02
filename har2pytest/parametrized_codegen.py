@@ -356,8 +356,9 @@ def gen_test_0_collect_response_data(
         function_name: API 函数名称
         param_var_name: 调用参数名（data 或 params）
         api_params: API 文件中的所有参数（已含 constant_params 覆盖值）
-        extra_time_params: 单时间参数名列表（可选，TIME_PARAMS 闸门未命中，
-            需额外传入 collect_list_query_data 豁免响应收集）
+        extra_time_params: 时间参数名列表（可选，TIME_PARAMS 闸门未命中的
+            时间对 start/end 成员与单时间参数，需额外传入
+            collect_list_query_data 豁免响应收集）
         value_pairs: 数值对元数据（可选，传入 collect_list_query_data
             按词干字段聚合响应 min/max 作为 Start/End 基线）
         field_map: 参数名到响应字段名的显式映射（可选，来自 api.json 手工

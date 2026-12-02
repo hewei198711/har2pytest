@@ -661,9 +661,15 @@ class TestCaseGenerator:
         content.extend(
             gen_test_0_collect_response_data(
                 ctx, api_info.description, function_name, param_var_name, test0_params,
-                extra_time_params=(
-                    sorted(tp_ctx.single_params) + sorted(tp_ctx.epoch_names)
-                ) or None,
+                # 收集免疫名单 = 时间对全体成员（start∪end）∪ 单时间参数（all_names）。
+                # 不能只传 single_params + epoch_names：xxxTime/xxxTimeEnd 这类普通
+                # 时间对成员既不命中 TIME_PARAMS 闸门也不在 epoch_names 中，会被
+                # 响应同名字段覆盖 list_query_data 的 datetime 基线（如时间参数被
+                # 覆盖为响应时间串或非日期文案），时间对组合用例随之发出错误值。
+                # epoch_names ⊆ all_names（epoch 成员取自 param_role，仅活跃对的
+                # start/end 填充），single_params 成员亦已并入 all_names，
+                # 故 all_names 即完整名单
+                extra_time_params=sorted(tp_ctx.all_names) or None,
                 value_pairs=vp_ctx.active_pairs or None,
                 field_map=api_info.field_map or None,
             )

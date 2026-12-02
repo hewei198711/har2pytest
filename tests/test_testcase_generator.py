@@ -2083,6 +2083,55 @@ def test_generate_parametrized_content_time_pair_without_constant_params(tmp_pat
 
 @allure.feature("测试用例生成器")
 @allure.story("生成参数化测试内容")
+@allure.title("测试时间对全体成员并入 test_0 收集免疫参数")
+def test_generate_parametrized_content_time_pair_collect_immunity(tmp_path, pagination_config):
+    # demoOffTime/demoOnTime 这类普通时间对成员不命中 TIME_PARAMS 闸门，
+    # 也不在 epoch_names 中；若只传 single_params + epoch_names 会漏掉它们，
+    # 响应同名字段将覆盖 list_query_data 的 datetime 基线（如时间参数被覆盖
+    # 为响应时间串或非日期文案），时间对组合用例发出错误值。生成侧须把
+    # all_names（start∪end∪单参数）整体传入
+    api_dir = tmp_path / "apis"
+    api_dir.mkdir(parents=True)
+    api_file = api_dir / "demo_time_pair_page.py"
+    api_file.write_text(
+        "def demo_time_pair_page(params=params, headers=headers):\n    pass\n",
+        encoding="utf-8",
+    )
+    _write_api_sidecar(
+        api_file,
+        url="/demo/time-pair/page",
+        description="演示时间对分页查询",
+        params={
+            "demoOffTime": "", "demoOffTimeEnd": "",
+            "demoOnTime": "", "demoOnTimeEnd": "",
+            "pageNum": 1, "pageSize": 10,
+        },
+        param_remarks={
+            "demoOffTime": "演示时间起区",
+            "demoOffTimeEnd": "演示时间止期",
+            "demoOnTime": "演示另一时间起区",
+            "demoOnTimeEnd": "演示另一时间止期",
+        },
+        time_pairs={
+            "demoOffTime": {"start": "demoOffTime", "end": "demoOffTimeEnd", "format": "%Y-%m-%d"},
+            "demoOnTime": {"start": "demoOnTime", "end": "demoOnTimeEnd", "format": "%Y-%m-%d"},
+        },
+    )
+
+    generator = TestCaseGenerator(api_dir=str(api_dir), output_dir=str(tmp_path / "output"))
+    content = generator.generate_parametrized_test_content(str(api_file), "test_task")
+
+    assert content is not None
+    # 时间对全体成员（含不命中 TIME_PARAMS 闸门的 demoOffTime/demoOnTime）
+    # 均出现在 collect 调用的豁免名单中
+    assert (
+        "collect_list_query_data(data, self.__class__.list_query_data, "
+        "['demoOffTime', 'demoOffTimeEnd', 'demoOnTime', 'demoOnTimeEnd'])"
+    ) in content
+
+
+@allure.feature("测试用例生成器")
+@allure.story("生成参数化测试内容")
 @allure.title("测试HAR组合参数拆分为多参数参数化方法")
 def test_generate_parametrized_content_combo_params(tmp_path):
     # 组合参数键（如 header,orderTypes）此前生成引用 list_query_data 中不存在的

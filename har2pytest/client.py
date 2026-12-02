@@ -393,10 +393,17 @@ class AsyncResponseContext:
         final_verify = verify if verify is not None else self._client.default_verify
         final_raise = raise_for_status if raise_for_status is not None else self._client.raise_for_status
 
-        # 发起请求（aiohttp/yarl 不接受 None 查询参数值，过滤掉以对齐 requests 行为）
+        # 发起请求（aiohttp/yarl 不接受 None 查询参数值，过滤掉以对齐 requests
+        # 行为；bool 同样不被接受——aiohttp 只收 str/int/float（bool 虽是 int
+        # 子类仍被显式拒绝），须转小写字符串对齐 Java/Spring 的布尔参数绑定，
+        # 否则请求构建阶段即抛 TypeError: Invalid variable type；同步 requests
+        # 路径原生支持 bool 故无需同样处理）
         request_kwargs = {}
         if params is not None:
-            request_kwargs["params"] = {k: v for k, v in params.items() if v is not None}
+            request_kwargs["params"] = {
+                k: ("true" if v else "false") if isinstance(v, bool) else v
+                for k, v in params.items() if v is not None
+            }
         if json_data is not None:
             request_kwargs["json"] = json_data
         if data is not None:
