@@ -65,9 +65,9 @@ class ParamSource:
     kind: str  # "step_response" | "container_projection" | "collect_projection" | "json_projection" | "test_data" | "literal"
     param_name: str = ""  # 参数名（test_data 类来源时即 test_data 字典的键）
     step_key: str | None = None  # step_response/container_projection/collect_projection/json_projection 时的来源键
-    path: tuple = ()  # step_response 时相对 data['data'] 的取值路径
+    path: tuple[Any, ...] = ()  # step_response 时相对 data['data'] 的取值路径
     value: Any = None  # 字面量或 HAR 录制值
-    projection: Any = None  # container_projection 时的投影树；collect_projection 时为字段名字符串；json_projection 时为请求键 → ("ref",路径)/("literal",值) 的有序字典
+    projection: Any = None  # container_projection 时的投影树；collect_projection 时为字段名字符串；json_projection 时为请求键 → ("ref",路径)/("ref_collect",(收集键,路径))/("literal",值) 的有序字典
     note: str | None = None  # test_data 来源时附加到生成代码行尾的注释提示（如值多处出现未自动引用）
 
 
@@ -80,7 +80,8 @@ class StepValueContext:
     flattened: dict[tuple[Any, ...], Any] = field(default_factory=dict)  # 响应 data 压平叶子 路径 → 值
     container_index: dict[tuple[Any, ...], Any] = field(default_factory=dict)  # 路径 → 容器（投影匹配候选）
     store_response: bool = True  # 响应是否被后续步骤引用（未引用则不生成存储行）
-    collect: dict | None = None  # 响应收集接口配置（COLLECT_RESPONSE_APIS 命中项）
+    collect: dict[str, Any] | None = None  # 响应收集接口配置（COLLECT_RESPONSE_APIS 命中项）
+    collect_flattened: dict[tuple[Any, ...], Any] | None = None  # 收集片段的叶子索引（路径相对 append 片段，仅 dict 片段）
     response_data: Any = None  # 响应 data 原文（响应收集接口匹配用）
 
 
@@ -111,7 +112,7 @@ def make_step_key(api_function_name: str, used_keys: set[str]) -> str:
     return key
 
 
-def find_collect_config(url: str) -> dict | None:
+def find_collect_config(url: str) -> dict[str, Any] | None:
     """返回 url 命中的响应收集接口配置（COLLECT_RESPONSE_APIS 子串匹配）。
 
     Args:
@@ -132,12 +133,12 @@ def find_collect_config(url: str) -> dict | None:
     return None
 
 
-def collect_append_path(cfg: dict) -> list:
+def collect_append_path(cfg: dict[str, Any]) -> list[Any]:
     """返回响应收集配置的 append 路径（未配置时默认 ["datas"]）。"""
     return cfg.get("append_path") or ["datas"]
 
 
-def collect_file_field(cfg: dict) -> str:
+def collect_file_field(cfg: dict[str, Any]) -> str:
     """返回响应收集配置的文件字段名（未配置时默认 "file"）。"""
     return cfg.get("file_field") or "file"
 
@@ -150,7 +151,7 @@ def flatten_data(data: Any, max_depth: int = _MAX_FLATTEN_DEPTH) -> dict[tuple[A
     """
     result: dict[tuple[Any, ...], Any] = {}
 
-    def walk(node: Any, path: tuple) -> None:
+    def walk(node: Any, path: tuple[Any, ...]) -> None:
         if isinstance(node, dict):
             if len(path) >= max_depth:
                 return
@@ -190,7 +191,7 @@ def _flatten_containers(data: Any, max_depth: int = _MAX_FLATTEN_DEPTH) -> dict[
     """
     result: dict[tuple[Any, ...], Any] = {}
 
-    def walk(node: Any, path: tuple) -> None:
+    def walk(node: Any, path: tuple[Any, ...]) -> None:
         if isinstance(node, dict):
             if node:  # 空 dict 不索引
                 result[path] = node
@@ -217,12 +218,12 @@ def _response_data(response_content: Any) -> Any:
     return response_content.get("data")
 
 
-def _field_matches(path: tuple, name: str) -> bool:
+def _field_matches(path: tuple[Any, ...], name: str) -> bool:
     """路径末段是字段名且与参数名不区分大小写一致。"""
     return bool(path) and isinstance(path[-1], str) and path[-1].lower() == name.lower()
 
 
-def _value_paths(flattened: dict, key: str) -> list[tuple]:
+def _value_paths(flattened: dict[tuple[Any, ...], Any], key: str) -> list[tuple[Any, ...]]:
     """压平索引中值（str 归一）等于 key 的全部叶子路径。"""
     return [path for path, value in flattened.items() if str(value) == key]
 
@@ -257,16 +258,22 @@ def _find_json_projection(
 ) -> ParamSource | None:
     """JSON 对象字符串参数与前序响应字段的跨形态子集投影。
 
-    请求值为合法 JSON 对象字符串且非空叶子数 ≥2（单叶子场景普通值兜底
-    已覆盖）时，若所有非空叶子值均在前序同一步骤的压平索引中同值命中
-    （完备子集，null/空串键保持字面量不参与匹配），且命中来源步骤键唯一
-    （同一 API 多次调用共享同一步骤键视为同一来源），则命中：渲染时以
-    json.dumps 把响应字段重组回字符串，保持接口声明的 string 形态
-    （如 senderAddress 请求 JSON 串 ↔ getPendingWarehouseByCompanyCode
-    扁平仓库对象）。
+    请求值为合法 JSON 对象字符串时，若其全部标量叶子（null/空串/容器键
+    保持字面量不参与匹配）在前序同一步骤的来源索引中同值命中（完备子集，
+    部分命中不成立），且命中来源步骤键唯一（同一 API 多次调用共享同一步骤
+    键视为同一来源），则命中：渲染时以 json.dumps 把响应字段重组回字符串，
+    保持接口声明的 string 形态。
 
-    不命中：非 JSON 对象字符串、叶子缺失（部分命中）、多个不同步骤键的
-    响应均包含全量叶子（歧义候选）。
+    候选来源两类：
+    - 整存步骤：响应压平索引（flattened），要求标量叶子 ≥2（单叶子场景
+      值兜底已覆盖）；
+    - 响应收集接口（COLLECT_RESPONSE_APIS）：收集片段索引（相对 append
+      片段压平），标量叶子 ≥1 即可——片段未整存，值兜底覆盖不到，故单
+      叶子 JSON 串（如海报 imageUrl ↔ 上传 fileUrlKey）也须可投影；
+      引用渲染为 test_data[collect_key][0][...]（取第一次上传片段）。
+
+    不命中：非 JSON 对象字符串、无标量叶子、叶子缺失（部分命中）、多个
+    不同步骤键的响应均包含全量叶子（歧义候选）。
     """
     try:
         parsed = json.loads(key)
@@ -275,29 +282,49 @@ def _find_json_projection(
     if not isinstance(parsed, dict) or not parsed:
         return None
     leaves = {
-        k: str(v) for k, v in parsed.items() if v is not None and v != ""
+        k: str(v)
+        for k, v in parsed.items()
+        if isinstance(v, (str, int, float, bool)) and v is not None and v != ""
     }
-    if len(leaves) < 2:
+    if not leaves:
         return None
-    hit_keys: dict[str, dict] = {}  # 步骤键 → 请求键到响应路径的映射
+    hit_keys: dict[str, dict] = {}  # 步骤键 → 请求键到投影来源的映射
     for prev in previous_indexes:
-        ref_map: dict[str, tuple] | None = {}
-        for k, v in leaves.items():
-            paths = _value_paths(prev.flattened, v)
-            if not paths:
-                ref_map = None
-                break
-            ref_map[k] = paths[0]
+        ref_map: dict[str, tuple] | None = None
+        if prev.collect is not None and prev.collect_flattened:
+            # 响应收集片段：单标量叶子亦可投影（片段未整存，值兜底不覆盖）
+            ref_map = {}
+            for k, v in leaves.items():
+                paths = _value_paths(prev.collect_flattened, v)
+                if not paths:
+                    ref_map = None
+                    break
+                ref_map[k] = ("collect", prev.collect["collect_key"], paths[0])
+        elif prev.flattened and len(leaves) >= 2:
+            ref_map = {}
+            for k, v in leaves.items():
+                paths = _value_paths(prev.flattened, v)
+                if not paths:
+                    ref_map = None
+                    break
+                ref_map[k] = ("step", paths[0])
         if ref_map is not None and prev.step_key not in hit_keys:
             hit_keys[prev.step_key] = ref_map
     if len(hit_keys) != 1:
         return None
     step_key, ref_map = next(iter(hit_keys.items()))
-    # 按请求 JSON 原键序构造投影：命中键引用响应路径，null/空串键保持字面量
-    projection = {
-        k: (("ref", ref_map[k]) if k in leaves else ("literal", v))
-        for k, v in parsed.items()
-    }
+    # 按请求 JSON 原键序构造投影：标量叶子键引用响应路径，
+    # null/空串/容器键保持字面量（容器值如海报 texts 布局信息响应中不存在）
+    projection = {}
+    for k, v in parsed.items():
+        if k in leaves:
+            kind = ref_map[k][0]
+            if kind == "step":
+                projection[k] = ("ref", ref_map[k][1])
+            else:
+                projection[k] = ("ref_collect", (ref_map[k][1], ref_map[k][2]))
+        else:
+            projection[k] = ("literal", v)
     return ParamSource(
         kind="json_projection",
         param_name=name,
@@ -353,6 +380,11 @@ def build_scenario_value_plan(
                 # 避免普通匹配产生指向未整存响应的悬空引用
                 if isinstance(request_info.response_content, dict):
                     step_ctx.response_data = request_info.response_content
+                    # 片段索引仅服务 JSON 字符串投影（渲染为 test_data[collect_key][0][...]
+                    # 引用），不参与普通叶子匹配，防止悬空引用
+                    items = _collect_response_items(step_ctx.response_data, collect_cfg)
+                    if isinstance(items, dict):
+                        step_ctx.collect_flattened = flatten_data(items)
             else:
                 data = _response_data(request_info.response_content)
                 if data is not None:
@@ -496,7 +528,7 @@ def _count_leaves(node: Any) -> int:
     return 1
 
 
-def _projection_tree(req: Any, resp: Any, resp_path: tuple) -> tuple[int, Any]:
+def _projection_tree(req: Any, resp: Any, resp_path: tuple[Any, ...]) -> tuple[int, Any]:
     """递归构建请求值 ``req`` 相对响应值 ``resp`` 的字段级投影树。
 
     dict 按字段名（不区分大小写）对齐、list 按索引对齐：叶子相等
@@ -551,7 +583,7 @@ def _projection_tree(req: Any, resp: Any, resp_path: tuple) -> tuple[int, Any]:
 def _find_projection(
     value: Any,
     previous_indexes: list[StepValueContext],
-) -> tuple[StepValueContext, tuple, Any] | None:
+) -> tuple[StepValueContext, tuple[Any, ...], Any] | None:
     """为容器参数寻找最佳字段级投影候选。
 
     遍历前序步骤响应索引中的所有容器，计算投影匹配分数（相等字段数），
@@ -564,7 +596,7 @@ def _find_projection(
     leaves = _count_leaves(value)
     if leaves == 0:
         return None
-    best: tuple[int, int, int, StepValueContext, tuple, Any] | None = None
+    best: tuple[int, int, int, StepValueContext, tuple[Any, ...], Any] | None = None
     for order, prev in enumerate(previous_indexes):
         for resp_path, resp_value in prev.container_index.items():
             score, tree = _projection_tree(value, resp_value, resp_path)
@@ -579,7 +611,7 @@ def _find_projection(
 
 
 def _find_list_leaf_projection(
-    value: list,
+    value: list[Any],
     previous_indexes: list[StepValueContext],
 ) -> tuple[StepValueContext, Any] | None:
     """为纯叶子列表参数寻找元素级引用投影（如 ``["AMT"]``）。
@@ -594,7 +626,7 @@ def _find_list_leaf_projection(
         return None
     ref_step: StepValueContext | None = None
     score = 0
-    tree: list = []
+    tree: list[Any] = []
     for item in value:
         if isinstance(item, (dict, list)):
             sub = _find_projection(item, previous_indexes)
@@ -766,7 +798,7 @@ def _resolve_param_source(
     return ParamSource(kind="test_data", param_name=name, value=value)
 
 
-def _collect_response_items(response_data: Any, cfg: dict) -> Any:
+def _collect_response_items(response_data: Any, cfg: dict[str, Any]) -> Any:
     """按配置 append_path 从响应 data 中取收集片段；路径不可达时返回 None。"""
     append_path = collect_append_path(cfg)
     items = response_data
@@ -821,7 +853,7 @@ def _find_collect_projection(
     return None
 
 
-def _path_segments(path: tuple) -> str:
+def _path_segments(path: tuple[Any, ...]) -> str:
     """把取值路径渲染为下标访问段（如 ``['list'][0]['id']``）。"""
     return "".join(
         f"[{part!r}]" if isinstance(part, str) else f"[{part}]"
@@ -838,17 +870,28 @@ def source_expression(source: ParamSource) -> str:
     raise ValueError(f"非引用型取值来源: {source.kind}")
 
 
-def render_test_data_init(plan: ScenarioValuePlan, indent: int = 8) -> list[str]:
+def render_test_data_init(
+    plan: ScenarioValuePlan,
+    indent: int = 8,
+    time_expressions: dict[str, str] | None = None,
+) -> list[str]:
     """生成测试方法顶部的 test_data 初始化代码行。
 
     ``test_data`` 声明为 ``dict`` 注解：字典值既含用例级标量也含步骤响应
     对象，不注解会被类型检查器推断为 ``dict[str, str]``，导致后续
     ``test_data['步骤键']['字段']`` 下标报错。
+
+    ``time_expressions`` 为时间参数动态表达式映射（参数名 → 代码表达式）：
+    命中参数不再渲染录制字面量，而是原样输出表达式（调用方负责保证表达式
+    引用的导入与局部变量可用），使起止时间等参数随运行日动态取值。
     """
+    exprs = time_expressions or {}
     lines = [" " * indent + "# 初始化测试数据字典，用于在步骤间传递数据"]
     lines.append(" " * indent + "test_data: dict = {")
     for name, value in plan.test_data_values.items():
-        lines.append(f"{' ' * (indent + 4)}{name!r}: {format_parameter_value(value)},")
+        expr = exprs.get(name)
+        rendered = expr if expr is not None else format_parameter_value(value)
+        lines.append(f"{' ' * (indent + 4)}{name!r}: {rendered},")
     lines.append(" " * indent + "}")
     lines.append("")
     return lines
@@ -888,7 +931,7 @@ def _projection_code(tree: Any, step_key: str, indent: int) -> list[str]:
     return [format_parameter_value(payload)]
 
 
-def _json_projection_code(projection: dict, step_key: str, indent: int) -> list[str]:
+def _json_projection_code(projection: dict[str, Any], step_key: str, indent: int) -> list[str]:
     """渲染 json_projection 为 json.dumps(多行字典, ensure_ascii=False) 代码。
 
     按请求 JSON 原键序输出：``("ref", 路径)`` 叶子渲染为 test_data 引用，
@@ -903,6 +946,10 @@ def _json_projection_code(projection: dict, step_key: str, indent: int) -> list[
     for key, (kind, payload) in projection.items():
         if kind == "ref":
             expr = f"test_data[{step_key!r}]{_path_segments(payload)}"
+        elif kind == "ref_collect":
+            # 响应收集片段引用：片段追加在 test_data[收集键] 列表，取第一次上传元素
+            collect_key, path = payload
+            expr = f"test_data[{collect_key!r}][0]{_path_segments(path)}"
         else:
             expr = format_parameter_value(payload)
         lines.append(f'{child}{json.dumps(key, ensure_ascii=False)}: {expr},')

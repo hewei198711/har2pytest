@@ -542,6 +542,59 @@ def test_build_plan_json_projection_exact_match_preferred(default_param_source_c
 
 @allure.feature("步骤取值处理")
 @allure.story("场景取值计划")
+@allure.title("测试 JSON 串标量键命中响应收集片段做投影引用")
+def test_build_plan_json_projection_collect_fragment(default_param_source_config, collect_upload_config):
+    # posterPic 形态：imageUrl 命中上传片段 fileUrlKey，texts 容器键保持字面量
+    poster_pic = json.dumps(
+        {
+            "imageUrl": "https://ucoss-test.perfect99.com/a.jpg",
+            "texts": [{"id": 1, "text": "擎天柱"}],
+        },
+        ensure_ascii=False,
+    )
+    upload = _upload_request("https://ucoss-test.perfect99.com/a.jpg")
+    gift = _make_request(url="/mgmt/prmt/loginGift/addLoginGift", post={"posterPic": poster_pic})
+    plan = build_scenario_value_plan([upload, gift], ["upload", "step_gift"])
+    source = plan.steps[1].param_sources["posterPic"]
+    assert source.kind == "json_projection"
+    assert source.step_key == "upload"
+    # 标量叶子引用收集片段首元素，容器键保持字面量
+    assert source.projection == {
+        "imageUrl": ("ref_collect", ("upload", ("fileUrlKey",))),
+        "texts": ("literal", [{"id": 1, "text": "擎天柱"}]),
+    }
+
+
+@allure.feature("步骤取值处理")
+@allure.story("场景取值计划")
+@allure.title("测试收集片段缺标量叶子时不做跨形态投影")
+def test_build_plan_json_projection_collect_missing_leaf(default_param_source_config, collect_upload_config):
+    # imageUrl 与片段 fileUrlKey 值不同：完备子集不成立 → test_data
+    poster_pic = json.dumps({"imageUrl": "https://other/url.jpg"}, ensure_ascii=False)
+    upload = _upload_request("https://x/1.jpg")
+    gift = _make_request(url="/mgmt/gift", post={"posterPic": poster_pic})
+    plan = build_scenario_value_plan([upload, gift], ["upload", "step_gift"])
+    source = plan.steps[1].param_sources["posterPic"]
+    assert source.kind == "test_data"
+    assert plan.test_data_values["posterPic"] == poster_pic
+
+
+@allure.feature("步骤取值处理")
+@allure.story("场景取值计划")
+@allure.title("测试整存步骤单标量叶子 JSON 串不投影")
+def test_build_plan_json_projection_store_single_leaf_test_data(default_param_source_config):
+    # 单标量叶子 + 整存来源：门槛 ≥2 不成立；值兜底也不命中（响应中是原始值而非 JSON 串）
+    single = json.dumps({"serialNo": "TNS12345"}, ensure_ascii=False)
+    first = _make_request(response={"code": 200, "data": {"serialNo": "TNS12345"}})
+    second = _make_request(post={"posterPic": single})
+    plan = build_scenario_value_plan([first, second], ["step_1", "step_2"])
+    source = plan.steps[1].param_sources["posterPic"]
+    assert source.kind == "test_data"
+    assert plan.test_data_values["posterPic"] == single
+
+
+@allure.feature("步骤取值处理")
+@allure.story("场景取值计划")
 @allure.title("测试 dict 响应顶层字段可参与长值匹配兜底")
 def test_build_plan_value_match_top_level_step_response(default_param_source_config):
     # dict 响应不再裁剪，顶层字段 serialNo 保存后可通过长值匹配被引用
@@ -1224,6 +1277,29 @@ def test_render_test_data_init_normal():
     assert lines[5] == ""
 
 
+@allure.feature("步骤取值处理")
+@allure.story("test_data 初始化渲染")
+@allure.title("测试时间参数按动态表达式渲染且非时间参数保持字面量")
+def test_render_test_data_init_time_expressions():
+    plan = ScenarioValuePlan()
+    plan.test_data_values = {
+        "startTime": "2026-12-04 00:00:00",
+        "endTime": "2026-12-05 00:00:00",
+        "activityName": "微微跳转产品",
+    }
+    lines = render_test_data_init(
+        plan,
+        indent=8,
+        time_expressions={
+            "startTime": '_today.strftime("%Y-%m-%d %H:%M:%S")',
+            "endTime": '_next_month_same_day.strftime("%Y-%m-%d %H:%M:%S")',
+        },
+    )
+    assert lines[2] == f"{' ' * 12}'startTime': _today.strftime(\"%Y-%m-%d %H:%M:%S\"),"
+    assert lines[3] == f"{' ' * 12}'endTime': _next_month_same_day.strftime(\"%Y-%m-%d %H:%M:%S\"),"
+    assert lines[4] == f"{' ' * 12}'activityName': \"微微跳转产品\","
+
+
 # ==================== render_param_dict_code ====================
 
 
@@ -1309,6 +1385,36 @@ def test_render_param_dict_code_json_projection():
     assert lines[1] == f"{' ' * 16}\"senderAddress\": json.dumps({{"
     assert lines[2] == f"{' ' * 24}\"provinceCode\": test_data['step_wh']['provinceCode'],"
     assert lines[3] == f"{' ' * 24}\"streetCode\": None,"
+    assert lines[4] == f"{' ' * 20}}}, ensure_ascii=False),"
+    assert lines[5] == " " * 12 + "}"
+
+
+@allure.feature("步骤取值处理")
+@allure.story("步骤参数字典渲染")
+@allure.title("测试 json_projection 收集片段引用渲染为列表首元素字段")
+def test_render_param_dict_code_json_projection_collect():
+    values = {
+        "posterPic": json.dumps(
+            {"imageUrl": "https://x/1.jpg", "texts": [{"id": 1}]}, ensure_ascii=False
+        ),
+    }
+    sources = {
+        "posterPic": ParamSource(
+            kind="json_projection",
+            param_name="posterPic",
+            step_key="upload",
+            projection={
+                "imageUrl": ("ref_collect", ("upload", ("fileUrlKey",))),
+                "texts": ("literal", [{"id": 1}]),
+            },
+        ),
+    }
+    code = render_param_dict_code(values, sources, indent=16)
+    lines = code.split("\n")
+    assert lines[0] == "{"
+    assert lines[1] == f"{' ' * 16}\"posterPic\": json.dumps({{"
+    assert lines[2] == f"{' ' * 24}\"imageUrl\": test_data['upload'][0]['fileUrlKey'],"
+    assert lines[3] == f"{' ' * 24}\"texts\": [{{\"id\": 1}}],"
     assert lines[4] == f"{' ' * 20}}}, ensure_ascii=False),"
     assert lines[5] == " " * 12 + "}"
 

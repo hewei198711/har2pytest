@@ -26,11 +26,14 @@ from har2pytest.parametrized_codegen import (
 )
 from har2pytest.scenario_codegen import (
     _apply_db_example_values,
+    build_scenario_number_expressions,
+    build_scenario_time_expressions,
     build_step_headers_arg,
     gen_scenario_test_method_definition,
     gen_step_function_body,
     gen_step_function_name,
 )
+from har2pytest.step_values import ScenarioValuePlan
 from har2pytest.testcase_generator import TestCaseGenerator
 from har2pytest.utils import MANUAL_KEEP_MARKER, format_params_for_python, parse_api_file, parse_state_values
 
@@ -451,6 +454,224 @@ def user_info(data=data, token=token):
     assert "allure" in content
     # 多接口场景：每个步骤接口都渲染为一个 story，主接口置首
     assert "@allure.story('/api/user/login', '/api/user/info')" in content
+
+
+@allure.feature("测试用例生成器")
+@allure.story("生成测试用例内容")
+@allure.title("测试场景模式时间对参数渲染为当天零点与明天零点动态表达式")
+def test_generate_scenario_time_pair_dynamic_expr(tmp_path, write_har):
+    # HAR 录制值含写死起止时间：生成物须替换为 datetime 动态表达式
+    har_file = write_har([
+        _make_har_entry(
+            "/api/prmt/add", "POST",
+            headers=[{"name": "Content-Type", "value": "application/json"}],
+            post_data={"mimeType": "application/json", "text": json.dumps({
+                "activityName": "活动A",
+                "startTime": "2026-12-04 00:00:00",
+                "endTime": "2026-12-05 00:00:00",
+            })},
+        ),
+    ])
+
+    api_dir = tmp_path / "apis" / "test_service"
+    api_dir.mkdir(parents=True)
+
+    api_file = api_dir / "prmt_add.py"
+    api_file.write_text("", encoding="utf-8")
+    _write_api_sidecar(
+        api_file,
+        url="/api/prmt/add",
+        description="新增活动",
+        data={"activityName": "", "startTime": "", "endTime": ""},
+        time_pairs={"": {"start": "startTime", "end": "endTime", "format": "%Y-%m-%d"}},
+    )
+
+    generator = TestCaseGenerator(api_dir=str(api_dir))
+    content = generator.generate_scenario_test_content(
+        har_file_path=str(har_file),
+        api_files=[str(api_file)],
+        task_id="test_task",
+        target_api_file=str(api_file),
+    )
+
+    assert content is not None
+    # 动态取值与 list_query 一致内联 datetime 表达式，仅补充 datetime/timedelta 导入
+    assert "from datetime import datetime, timedelta" in content
+    assert "_today" not in content
+    # test_data 初始化按内联表达式渲染，录制字面量不再写死
+    assert "'startTime': datetime.now().date().strftime(\"%Y-%m-%d %H:%M:%S\")," in content
+    assert (
+        "'endTime': (datetime.now() + timedelta(days=1)).date().strftime(\"%Y-%m-%d %H:%M:%S\"),"
+        in content
+    )
+    assert "2026-12-04 00:00:00" not in content
+    assert "2026-12-05 00:00:00" not in content
+
+
+@allure.feature("测试用例生成器")
+@allure.story("场景时间动态取值")
+@allure.title("测试时间对表达式生成按角色映射且非日期串或非用例级参数跳过")
+def test_build_scenario_time_expressions():
+    request_info = ParsedRequestInfo(
+        url="/api/prmt/add",
+        method="POST",
+        post_data={
+            "startTime": "2026-12-04 00:00:00",
+            "endTime": "2026-12-05 00:00:00",
+            "limitDate": "2026-11",
+            "orderDate": 1796265000,  # 数值时间戳不参与动态化
+            "notInPlan": "2026-12-01",
+        },
+    )
+    api_info = APIFileInfo(
+        function_name="prmt_add",
+        time_pairs={
+            "": {"start": "startTime", "end": "endTime", "format": "%Y-%m-%d"},
+            "limit": {"start": "limitStart", "end": "limitEnd", "format": "%Y-%m"},
+        },
+    )
+    plan = ScenarioValuePlan()
+    plan.test_data_values = {
+        "startTime": "2026-12-04 00:00:00",
+        "endTime": "2026-12-05 00:00:00",
+    }
+
+    exprs = build_scenario_time_expressions([("step_prmt_add", api_info, request_info)], plan)
+
+    assert exprs == {
+        "startTime": 'datetime.now().date().strftime("%Y-%m-%d %H:%M:%S")',
+        "endTime": '(datetime.now() + timedelta(days=1)).date().strftime("%Y-%m-%d %H:%M:%S")',
+    }
+
+
+@allure.feature("测试用例生成器")
+@allure.story("场景时间动态取值")
+@allure.title("测试无时间对或录制值非日期串时不生成表达式")
+def test_build_scenario_time_expressions_skip_non_datetime():
+    request_info = ParsedRequestInfo(
+        url="/api/prmt/add",
+        method="POST",
+        post_data={"startTime": "", "endTime": ""},
+    )
+    api_info = APIFileInfo(
+        function_name="prmt_add",
+        time_pairs={"": {"start": "startTime", "end": "endTime", "format": "%Y-%m-%d"}},
+    )
+    plan = ScenarioValuePlan()
+    plan.test_data_values = {"startTime": "", "endTime": ""}
+
+    exprs = build_scenario_time_expressions([("step_prmt_add", api_info, request_info)], plan)
+
+    assert exprs == {}
+
+
+@allure.feature("测试用例生成器")
+@allure.story("场景编号动态取值")
+@allure.title("测试新增类接口编号参数生成时间戳表达式且各类非编号值跳过")
+def test_build_scenario_number_expressions():
+    request_info = ParsedRequestInfo(
+        url="/api/prmt/add",
+        method="POST",
+        post_data={
+            "activityNumber": "2026001",
+            "serialNo": "12345678",  # 备注为编码不是编号：不命中
+            "couponId": "1270722876147920125",  # id 非录入编号：不命中
+            "shortNumber": "123",  # 纯数字但不足 4 位：不命中
+            "letterNumber": "ww061605",  # 含字母：不命中
+            "notInPlanNumber": "9999",  # 不在用例级 test_data：不命中
+        },
+    )
+    api_info = APIFileInfo(
+        function_name="prmt_add",
+        param_remarks={
+            "activityNumber": "活动编号",
+            "serialNo": "主产品编码",
+            "couponId": "优惠券id",
+            "shortNumber": "活动编号",
+            "letterNumber": "活动编号",
+            "notInPlanNumber": "活动编号",
+        },
+    )
+    plan = ScenarioValuePlan()
+    plan.test_data_values = {
+        "activityNumber": "2026001",
+        "serialNo": "12345678",
+        "couponId": "1270722876147920125",
+        "shortNumber": "123",
+        "letterNumber": "ww061605",
+    }
+
+    exprs = build_scenario_number_expressions([("step_prmt_add", api_info, request_info)], plan)
+
+    assert exprs == {"activityNumber": 'datetime.now().strftime("%Y%m%d%H%M%S")'}
+
+
+@allure.feature("测试用例生成器")
+@allure.story("场景编号动态取值")
+@allure.title("测试非新增类接口的编号参数不动态化")
+def test_build_scenario_number_expressions_skip_non_create_api():
+    # 分页查询接口的编号是已有实体标识，动态化会查不到数据
+    request_info = ParsedRequestInfo(
+        url="/api/prmt/shoppedGift/page",
+        method="GET",
+        query_params={"activityNumber": "2026001"},
+    )
+    api_info = APIFileInfo(
+        function_name="prmt_shoppedGift_page",
+        param_remarks={"activityNumber": "活动编号"},
+    )
+    plan = ScenarioValuePlan()
+    plan.test_data_values = {"activityNumber": "2026001"}
+
+    exprs = build_scenario_number_expressions([("step_page", api_info, request_info)], plan)
+
+    assert exprs == {}
+
+
+@allure.feature("测试用例生成器")
+@allure.story("生成测试用例内容")
+@allure.title("测试新增类接口编号参数渲染为时间戳动态表达式")
+def test_generate_scenario_number_timestamp_expr(tmp_path, write_har):
+    # 服务端要求新建实体编号唯一：录制值须替换为运行日时间戳（备注为编码的不动）
+    har_file = write_har([
+        _make_har_entry(
+            "/api/prmt/add", "POST",
+            headers=[{"name": "Content-Type", "value": "application/json"}],
+            post_data={"mimeType": "application/json", "text": json.dumps({
+                "activityName": "活动A",
+                "activityNumber": "2026001",
+                "serialNo": "12345678",
+            })},
+        ),
+    ])
+
+    api_dir = tmp_path / "apis" / "test_service"
+    api_dir.mkdir(parents=True)
+
+    api_file = api_dir / "prmt_add.py"
+    api_file.write_text("", encoding="utf-8")
+    _write_api_sidecar(
+        api_file,
+        url="/api/prmt/add",
+        description="新增活动",
+        data={"activityName": "", "activityNumber": "", "serialNo": ""},
+        param_remarks={"activityNumber": "活动编号", "serialNo": "主产品编码"},
+    )
+
+    generator = TestCaseGenerator(api_dir=str(api_dir))
+    content = generator.generate_scenario_test_content(
+        har_file_path=str(har_file),
+        api_files=[str(api_file)],
+        task_id="test_task",
+        target_api_file=str(api_file),
+    )
+
+    assert content is not None
+    assert "from datetime import datetime, timedelta" in content
+    assert "'activityNumber': datetime.now().strftime(\"%Y%m%d%H%M%S\")," in content
+    # 备注为编码的实体编号与录制值照旧
+    assert "'serialNo': \"12345678\"," in content
+    assert "2026001" not in content
 
 
 @allure.feature("测试用例生成器")

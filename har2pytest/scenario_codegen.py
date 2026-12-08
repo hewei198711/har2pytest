@@ -10,6 +10,7 @@ headers 差异对比、步骤断言等。
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 from .codegen import render_lines
@@ -18,6 +19,7 @@ from .db_probe import extract_db_values
 from .logger import logger
 from .models import APIFileInfo, ParsedRequestInfo
 from .step_values import (
+    ScenarioValuePlan,
     StepValueContext,
     _path_segments,
     build_scenario_value_plan,
@@ -215,10 +217,143 @@ def gen_scenario_test_method_definition(
 # ==================== 步骤函数生成 ====================
 
 
+# 时间参数录制值的 strftime 形态推断（完整 datetime → 日期 → 年月，其余返回 None）
+_DATETIME_FORMAT_PATTERNS = (
+    (re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$"), "%Y-%m-%d %H:%M:%S"),
+    (re.compile(r"^\d{4}-\d{2}-\d{2}$"), "%Y-%m-%d"),
+    (re.compile(r"^\d{4}-\d{2}$"), "%Y-%m"),
+)
+
+
+def _infer_datetime_format(value: Any) -> str | None:
+    """从录制值字符串形态推断 strftime 格式；非日期串（含数值时间戳）返回 None。"""
+    if not isinstance(value, str):
+        return None
+    for pattern, fmt in _DATETIME_FORMAT_PATTERNS:
+        if pattern.fullmatch(value):
+            return fmt
+    return None
+
+
+def build_scenario_time_expressions(
+    matched: list[tuple[str, APIFileInfo, ParsedRequestInfo]],
+    plan: ScenarioValuePlan,
+) -> dict[str, str]:
+    """为用例级时间对参数生成 datetime 动态取值表达式。
+
+    依据 api.json 的 time_pairs 元数据识别参数角色（start/end），以 HAR
+    录制值的字符串形态推断 strftime 格式（保持请求形态不变）；仅当参数
+    落在用例级 test_data（test_data 取值来源）且录制值形态可识别时生效：
+
+    - start：当天零点；
+    - end：明天零点。
+
+    date 对象对时间指令（%H:%M:%S）恒输出 00:00:00，用 .date() 取值即可
+    天然归零，省去 replace 归零链——与 list_query 产物的 datetime 内联
+    形态同样简洁。
+
+    Returns:
+        参数名 → 表达式代码映射（有表达式时生成物需补充 datetime/timedelta 导入）
+    """
+    exprs: dict[str, str] = {}
+    for _, api_info, request_info in matched:
+        har_values: dict[str, Any] = dict(request_info.path_params or {})
+        har_values.update(request_info.query_params or {})
+        if isinstance(request_info.post_data, dict):
+            har_values.update(request_info.post_data)
+        for info in api_info.time_pairs.values():
+            for role, key in (("start", info["start"]), ("end", info["end"])):
+                if key in exprs or key not in plan.test_data_values:
+                    continue
+                fmt = _infer_datetime_format(har_values.get(key))
+                if fmt is None:
+                    continue
+                if role == "start":
+                    exprs[key] = f'datetime.now().date().strftime("{fmt}")'
+                else:
+                    exprs[key] = f'(datetime.now() + timedelta(days=1)).date().strftime("{fmt}")'
+    return exprs
+
+
+def _inject_time_imports(content: list[str]) -> None:
+    """为动态取值表达式补充 datetime/timedelta 导入（幂等）。
+
+    与 list_query 路径的 insert_datetime_import 同款定位（``import os`` 后
+    插入）；已存在 ``from datetime import datetime`` 时原地扩展 timedelta。
+    """
+    if "from datetime import datetime, timedelta" in content:
+        return
+    if "from datetime import datetime" in content:
+        idx = content.index("from datetime import datetime")
+        content[idx] = "from datetime import datetime, timedelta"
+        return
+    os_idx = next((i for i, line in enumerate(content) if line == "import os"), 0)
+    content.insert(os_idx + 1, "from datetime import datetime, timedelta")
+
+
+# 新增类接口词元：编号唯一约束只对新建实体有意义，查询/编辑接口的编号
+# 是已有实体标识，动态化会查不到数据或撞唯一校验
+_CREATE_API_TOKENS = ("add", "create", "save", "insert")
+# 编号类备注关键字：人工录入的唯一编号（如“活动编号”）；实体编码备注
+# 为“编码”（如“主产品编码”），不命中，避免把响应引用的编码动态化
+_NUMBER_REMARK_KEYWORD = "编号"
+# 编号动态值的取值格式：运行日时间戳（秒级），14 位纯数字
+_NUMBER_TIMESTAMP_FORMAT = "%Y%m%d%H%M%S"
+
+
+def _is_create_api(api_info: APIFileInfo) -> bool:
+    """接口是否为新增类（函数名词元以 add/create/save/insert 开头）。"""
+    tokens = re.split(r"[^A-Za-z]+", api_info.function_name or "")
+    return any(token.lower().startswith(_CREATE_API_TOKENS) for token in tokens if token)
+
+
+def build_scenario_number_expressions(
+    matched: list[tuple[str, APIFileInfo, ParsedRequestInfo]],
+    plan: ScenarioValuePlan,
+) -> dict[str, str]:
+    """为新增类接口的“编号”参数生成时间戳动态取值表达式。
+
+    服务端要求新建实体的编号全局唯一（如活动编号 activityNumber），录制
+    值重复提交会撞唯一校验，故改为运行日时间戳。识别条件须同时满足：
+
+    - 接口为新增类（函数名词元以 add/create/save/insert 开头）；
+    - 参数备注含“编号”（实体编码类备注为“编码”，不命中）；
+    - 录制值为纯数字串（≥4 位，排除 status/count 类短数字与字母编号）；
+    - 参数名不含 id（id 是实体主键，不是录入编号）；
+    - 参数落在用例级 test_data（未被前序响应引用——响应引用的编号是
+      实体已有标识，不能改）。
+
+    Returns:
+        参数名 → 表达式代码映射（有表达式时生成物需补充 datetime 导入）
+    """
+    exprs: dict[str, str] = {}
+    for _, api_info, request_info in matched:
+        if not _is_create_api(api_info):
+            continue
+        har_values: dict[str, Any] = dict(request_info.path_params or {})
+        har_values.update(request_info.query_params or {})
+        if isinstance(request_info.post_data, dict):
+            har_values.update(request_info.post_data)
+        for name, value in har_values.items():
+            if name in exprs or name not in plan.test_data_values:
+                continue
+            if "id" in name.lower():
+                continue
+            remark = str((api_info.param_remarks or {}).get(name, ""))
+            if _NUMBER_REMARK_KEYWORD not in remark:
+                continue
+            if not isinstance(value, (str, int)) or isinstance(value, bool):
+                continue
+            if not re.fullmatch(r"[0-9]{4,}", str(value)):
+                continue
+            exprs[name] = f'datetime.now().strftime("{_NUMBER_TIMESTAMP_FORMAT}")'
+    return exprs
+
+
 def match_scenario_steps(
     requests: list[ParsedRequestInfo],
     api_files: list[str],
-) -> tuple[list[tuple[str, APIFileInfo, ParsedRequestInfo]], list[dict], list[str]]:
+) -> tuple[list[tuple[str, APIFileInfo, ParsedRequestInfo]], list[dict[str, Any]], list[str]]:
     """第一遍匹配：为每个请求匹配 API 文件并分配步骤名。
 
     步骤名确定后才能构建取值计划，且类头的多 story 装饰器也需要全部
@@ -236,7 +371,7 @@ def match_scenario_steps(
     """
     track_enabled = APIConfig.TRACK_PARAM_SOURCES()
     matched: list[tuple[str, APIFileInfo, ParsedRequestInfo]] = []
-    step_calls: list[dict] = []
+    step_calls: list[dict[str, Any]] = []
     step_keys: list[str] = []
     name_counters: dict[str, int] = {}
     used_keys: set[str] = set()
@@ -284,10 +419,10 @@ def gen_scenario_step_functions(
     render_ctx: dict[str, Any],
     content: list[str],
     matched: list[tuple[str, APIFileInfo, ParsedRequestInfo]],
-    step_calls: list[dict],
+    step_calls: list[dict[str, Any]],
     step_keys: list[str],
     class_headers: dict[str, Any] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """生成场景测试步骤函数。
 
     基于 match_scenario_steps 的匹配结果分析步骤取值计划（哪些参数取前序
@@ -314,8 +449,16 @@ def gen_scenario_step_functions(
     value_plan = build_scenario_value_plan(
         [item[2] for item in matched], step_keys
     )
+    # 时间对参数动态取值：start 当天零点、end 明天零点；新增类接口的
+    # “编号”参数改为运行日时间戳（服务端要求新建实体编号唯一）——均为
+    # 动态表达式替换录制字面量，与 list_query 产物一致内联 datetime 形态
+    time_expressions = build_scenario_time_expressions(matched, value_plan)
+    number_expressions = build_scenario_number_expressions(matched, value_plan)
     if track_enabled:
-        content.extend(render_test_data_init(value_plan, indent=8))
+        expressions = {**number_expressions, **time_expressions}
+        if expressions:
+            _inject_time_imports(content)
+        content.extend(render_test_data_init(value_plan, indent=8, time_expressions=expressions))
 
     # JSON 字符串子集投影的产物需要 json.dumps 重组渲染，头部补充 import json
     if any(
@@ -415,7 +558,7 @@ def gen_step_function_body(
     request_info: ParsedRequestInfo | None = None,
     class_headers: dict[str, Any] | None = None,
     value_ctx: StepValueContext | None = None,
-    collect_cfg: dict | None = None,
+    collect_cfg: dict[str, Any] | None = None,
 ) -> None:
     """生成步骤函数体。
 
