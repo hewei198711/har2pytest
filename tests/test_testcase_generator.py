@@ -176,7 +176,16 @@ def test_format_test_case_params(params, checks):
 @allure.feature("测试用例生成器")
 @allure.story("处理参数到映射")
 @allure.title("测试处理参数到映射")
-def test_normalize_params_for_parametrization():
+def test_normalize_params_for_parametrization(monkeypatch):
+    # commitDateBegin/End 是否归入时间参数取决于 TIME_PARAMS 关键字，显式声明以免
+    # 断言随外部配置变化（单元测试须自包含）
+    APIConfig.get_config("TIME_PARAMS")
+    assert APIConfig._config is not None
+    monkeypatch.setitem(
+        APIConfig._config,
+        "TIME_PARAMS",
+        ["starttime", "endtime", "datebegin", "dateend"],
+    )
     requests_params = [
         {"keyword": "TS001"},
         {"keyword": "TS002"},
