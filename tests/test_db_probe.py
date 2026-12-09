@@ -377,6 +377,43 @@ def test_auto_discover_table_ambiguous(monkeypatch):
 
 @allure.feature("数据库参数探测")
 @allure.story("自动找表")
+@allure.title("测试参数名词元覆盖表名段时免除多余词惩罚")
+def test_auto_discover_table_param_name_covers_table_segment(monkeypatch):
+    _patch_db_config(monkeypatch, _fake_db_config(api_table_map={}))
+    conn = _FakeConn(
+        [],
+        None,
+        discover_rows=[
+            ("demo_db", "demo_ledger_entry_book", "entry_book_id"),
+            ("demo_db", "demo_ledger_entry_apply", "entry_book_id"),
+        ],
+    )
+    # URL 词元只有 demo/ledger/entry，book 段只出现在参数名里：
+    # 不把参数名词元并入惩罚基准时两表严格同分（17:17）按歧义放弃，
+    # 并入后正确表不再被罚（25:17）唯一胜出
+    result = _auto_discover_table(conn, "/demo/ledger/entry/query", ["entryBookId"])
+    assert result == ("demo_db.demo_ledger_entry_book", 1)
+
+
+@allure.feature("数据库参数探测")
+@allure.story("自动找表")
+@allure.title("测试参数名词元仍无法区分同构表时保持歧义不放行")
+def test_auto_discover_table_param_name_keeps_ambiguous(monkeypatch):
+    _patch_db_config(monkeypatch, _fake_db_config(api_table_map={}))
+    conn = _FakeConn(
+        [],
+        None,
+        discover_rows=[
+            ("demo_db", "demo_order_a", "self_code"),
+            ("demo_db", "demo_order_b", "self_code"),
+        ],
+    )
+    # 两张表多出的词段都与参数名无关，仍应判歧义而不是随便选一张
+    assert _auto_discover_table(conn, "/demo/order/query", ["selfCode"]) is None
+
+
+@allure.feature("数据库参数探测")
+@allure.story("自动找表")
 @allure.title("测试自动找表无候选表时返回 None")
 def test_auto_discover_table_no_candidates(monkeypatch):
     _patch_db_config(monkeypatch, _fake_db_config(api_table_map={}))

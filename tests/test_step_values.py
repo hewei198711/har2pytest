@@ -547,12 +547,12 @@ def test_build_plan_json_projection_collect_fragment(default_param_source_config
     # posterPic 形态：imageUrl 命中上传片段 fileUrlKey，texts 容器键保持字面量
     poster_pic = json.dumps(
         {
-            "imageUrl": "https://ucoss-test.perfect99.com/a.jpg",
+            "imageUrl": "https://cdn.example.com/a.jpg",
             "texts": [{"id": 1, "text": "擎天柱"}],
         },
         ensure_ascii=False,
     )
-    upload = _upload_request("https://ucoss-test.perfect99.com/a.jpg")
+    upload = _upload_request("https://cdn.example.com/a.jpg")
     gift = _make_request(url="/mgmt/prmt/loginGift/addLoginGift", post={"posterPic": poster_pic})
     plan = build_scenario_value_plan([upload, gift], ["upload", "step_gift"])
     source = plan.steps[1].param_sources["posterPic"]

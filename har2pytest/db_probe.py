@@ -545,6 +545,35 @@ def _extra_segment_penalty(table_name: str, keywords: list[str]) -> int:
     return extra * _EXTRA_SEGMENT_PENALTY
 
 
+def _param_name_terms(param_names: list[str]) -> list[str]:
+    """键类参数（xxxId/xxxNo/xxxCode）的实体词干，只用于放宽多余词段惩罚。
+
+    表名核心业务段常与键类参数同源（entryBookId ↔ demo_ledger_entry_book），
+    这些段不在 URL 词元里但显然不属于“多余词”。两类边界：
+    ①只认以 id/no/code 结尾的参数：通用业务属性（bizType/status 等）与表名
+    重合时与主表选择无关，实测放行后一批无业务域的接口会凭它错选无关库表；
+    ②结果只并进惩罚判定基准，不参与表名相似度加分与候选反查——重合只说明
+    该段与接口业务相关，不足以证明这张表就是主表。
+    """
+    terms: list[str] = []
+    for name in param_names:
+        lowered = name.lower()
+        stripped = next(
+            (
+                lowered[: -len(suffix)]
+                for suffix in ("id", "no", "code")
+                if lowered.endswith(suffix) and len(lowered) > len(suffix)
+            ),
+            "",
+        )
+        if not stripped:
+            continue
+        for term in _word_terms(stripped):
+            if len(term) >= 3 and term not in _GENERIC_COLUMNS and term not in terms:
+                terms.append(term)
+    return terms
+
+
 def _discover_in_scope(
     conn: Any,
     api_url: str,
@@ -582,6 +611,17 @@ def _discover_in_scope(
     biz_params = [p for p in param_names if not any(c in _GENERIC_COLUMNS for c in _column_candidates(p))]
     unique_tables = _unique_index_tables(conn, biz_params, databases)
     preferred = _preferred_tables()
+    # 并列消歧键：用「URL 词元 ∪ 参数名词元」重算一次多余词段惩罚，仅作同分时的
+    # 次级排序键，不进主分。表名核心业务段常只出现在参数名里而非 URL
+    # （/demo/ledger/entry/query… 配 entryBookId → demo_ledger_entry_book），
+    # 主分并列时用它能选出正确表。两个边界：
+    # ①直接并入主惩罚基准会改变非并列排序——全量实测为上百个原本正确的选表
+    # 丢失、两百余个换表，且新增命中多为跨域错表，故只作次级键；
+    # ②域内阶段（databases 非 None）不启用——那里并列的原语义是“域内无唯一胜出
+    # 者就回退全库”，提前破局会锁定一张域内弱表。
+    param_terms = (
+        [] if param_scope or databases is not None else _param_name_terms(param_names)
+    )
     scored = sorted(
         (
             (
@@ -591,23 +631,30 @@ def _discover_in_scope(
                 - (0 if param_scope else _extra_segment_penalty(table, keywords))
                 - _table_backup_penalty(table),
                 table.lower() in preferred,
+                # 参数名词元能解释的表名词段越多该值越大（参与排序前先取负）
+                -(_extra_segment_penalty(table, keywords + param_terms) if param_terms else 0),
                 table,
             )
             for table, hits in candidates.items()
         ),
         reverse=True,
     )
-    # 同分且同为（或同不为）preferred 才算真歧义：preferred 是排序次级键，
-    # 同分时应由它破局而不是放弃探测
-    if len(scored) > 1 and scored[1][0] == scored[0][0] and scored[1][1] == scored[0][1]:
+    # 主分、preferred、消歧键三者全同才算真歧义：preferred（人工先验）必须排在
+    # 参数名词元之前破局，否则会把原本靠 preferred 选对的表换掉（实测 5 例）
+    if (
+        len(scored) > 1
+        and scored[1][0] == scored[0][0]
+        and scored[1][1] == scored[0][1]
+        and scored[1][2] == scored[0][2]
+    ):
         if databases is None:
-            names = ", ".join(item[2] for item in scored[:5])
+            names = ", ".join(item[3] for item in scored[:5])
             _warn_once(
                 f"ambiguous:{api_url}",
                 f"接口 {api_url} 自动找表有多个并列候选（{names}），请在 DB_CONFIG.api_table_map 中显式配置该接口的表映射",
             )
         return None
-    winner = scored[0][2]
+    winner = scored[0][3]
     # 命中数保持「列反查命中列数」语义（仅表名命中时为覆盖词元数），胜出后单独取
     return winner, col_hits.get(winner, candidates[winner])
 

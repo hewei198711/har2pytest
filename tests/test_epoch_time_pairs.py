@@ -15,8 +15,6 @@ from har2pytest.parametrized_codegen import gen_list_query_data_class_attr
 from har2pytest.testcase_generator import TestCaseGenerator
 from har2pytest.time_pair import TimePairContext
 from har2pytest.utils import (
-    EPOCH_MS_FORMAT,
-    EPOCH_S_FORMAT,
     build_epoch_time_pairs,
     clear_api_file_cache,
 )
